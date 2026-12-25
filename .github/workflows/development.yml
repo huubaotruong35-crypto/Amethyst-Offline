@@ -22,11 +22,12 @@ on:
 
 permissions:
   contents: read
-  actions: write
 
 concurrency:
+  # Keep iOS builds serialized without silently replacing queued runs.
+  # GitHub retains up to 100 pending runs for this concurrency group.
   group: amethyst-ios-full-ipa-${{ github.ref }}
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   build-ios:
