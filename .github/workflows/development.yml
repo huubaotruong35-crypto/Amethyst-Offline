@@ -1,0 +1,216 @@
+name: Amethyst iOS Full IPA (Minecraft 26.3)
+
+on:
+  push:
+    branches:
+      - ci/full-ipa-mc-26-3
+  workflow_dispatch:
+    inputs:
+      ios_source_ref:
+        description: "Ryan Amethyst-iOS branch, tag, or commit"
+        required: true
+        default: "ebe910c4a69dbe17a1c4686cefceed956dd00856"
+        type: string
+      build_mode:
+        description: "Native build configuration"
+        required: true
+        default: "Release"
+        type: choice
+        options:
+          - Release
+          - Debug
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: amethyst-ios-full-ipa-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-ios:
+    name: Build unsigned ARM64 Full IPA
+    runs-on: macos-26
+    timeout-minutes: 120
+    env:
+      IOS_SOURCE_REF: ${{ inputs.ios_source_ref || 'ebe910c4a69dbe17a1c4686cefceed956dd00856' }}
+      RELEASE_MODE: ${{ inputs.build_mode == 'Debug' && '0' || '1' }}
+      PLATFORM: "2"
+      SLIMMED: "0"
+      SLIMMED_ONLY: "0"
+
+    steps:
+      - name: Checkout offline fork and patch files
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: false
+
+      - name: Prepare iOS source directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf Amethyst-iOS
+
+      - name: Checkout LWJGL 3.4.1 and MobileGlues source
+        uses: actions/checkout@v4
+        with:
+          repository: ryanmurf/Amethyst-iOS
+          ref: ${{ env.IOS_SOURCE_REF }}
+          path: Amethyst-iOS
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Verify source revision and recursive submodules
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd Amethyst-iOS
+          echo "Source ref: ${IOS_SOURCE_REF}"
+          echo "Resolved commit: $(git rev-parse HEAD)"
+          git submodule status --recursive
+          grep -q 'lwjgl-3.4.1' Natives/JavaLauncher.m
+          grep -q 'lwjgl-3.4.1' Makefile
+          grep -q 'java-25-openjdk' Makefile
+          grep -q 'ryanmurf/MobileGlues' .gitmodules
+
+      - name: Apply offline-mode and iOS linker patches
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd Amethyst-iOS
+
+          gpatch --dry-run ./Natives/MinecraftResourceDownloadTask.m ../MinecraftResourceDownloadTask.patch
+          gpatch ./Natives/MinecraftResourceDownloadTask.m ../MinecraftResourceDownloadTask.patch
+
+          gpatch --dry-run ./Natives/CMakeLists.txt ../CMakeLists.patch
+          gpatch ./Natives/CMakeLists.txt ../CMakeLists.patch
+
+          # JavaLauncher.m in the selected Ryan branch already contains
+          # mach/mach.h and the Minecraft 26.x -> LWJGL 3.4.1 selection.
+          grep -q '#include <mach/mach.h>' Natives/JavaLauncher.m
+
+      - name: Select Xcode and verify iOS SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -d /Applications/Xcode_26.3.app ]]; then
+            sudo xcode-select -s /Applications/Xcode_26.3.app
+          fi
+          xcode-select -p
+          xcodebuild -version
+          echo "iOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "SDKPATH=$(xcrun --sdk iphoneos --show-sdk-path)" >> "$GITHUB_ENV"
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install ldid make cmake wget
+          brew install --cask zulu@8
+
+          echo "$(brew --prefix)/opt/make/libexec/gnubin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+
+          JDK8_HOME="$(/usr/libexec/java_home -v 1.8)"
+          "$JDK8_HOME/bin/javac" -version
+          echo "BOOTJDK=$JDK8_HOME/bin" >> "$GITHUB_ENV"
+
+          cmake --version
+          gmake --version
+          ldid -h >/dev/null 2>&1 || true
+          wget --version | head -n 1
+
+      - name: Build JavaApp serially
+        working-directory: Amethyst-iOS
+        shell: bash
+        run: |
+          set -euo pipefail
+          gmake java JOBS=1 PLATFORM="$PLATFORM" RELEASE="$RELEASE_MODE" \
+            BOOTJDK="$BOOTJDK" SDKPATH="$SDKPATH"
+
+      - name: Build ARM64 app and dSYM
+        working-directory: Amethyst-iOS
+        shell: bash
+        run: |
+          set -euo pipefail
+          JOBS="$(sysctl -n hw.logicalcpu)"
+          gmake -j"$JOBS" dsym PLATFORM="$PLATFORM" RELEASE="$RELEASE_MODE" \
+            BOOTJDK="$BOOTJDK" SDKPATH="$SDKPATH"
+
+      - name: Package Full IPA with Java 25 runtime
+        working-directory: Amethyst-iOS
+        shell: bash
+        run: |
+          set -euo pipefail
+          gmake package PLATFORM="$PLATFORM" RELEASE="$RELEASE_MODE" \
+            BOOTJDK="$BOOTJDK" SDKPATH="$SDKPATH"
+
+      - name: Validate Full IPA contents
+        working-directory: Amethyst-iOS
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          IPA_FILES=(artifacts/org.angelauramc.amethyst-*-ios.ipa)
+          if [[ ${#IPA_FILES[@]} -ne 1 ]]; then
+            echo "Expected exactly one Full IPA, found ${#IPA_FILES[@]}"
+            printf '%s\n' "${IPA_FILES[@]}"
+            exit 1
+          fi
+
+          IPA="${IPA_FILES[0]}"
+          unzip -tq "$IPA"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          unzip -q "$IPA" -d "$TMP_DIR"
+
+          APP="$TMP_DIR/Payload/AngelAuraAmethyst.app"
+          test -d "$APP"
+          test -f "$APP/java_runtimes/java-25-openjdk/release"
+          test -f "$APP/libs/lwjgl-3.4.1/lwjgl.jar"
+          test -f "$APP/Frameworks/libmobileglues.dylib"
+
+          python3 - "$APP" <<'PY'
+          import pathlib, sys, zipfile
+
+          app = pathlib.Path(sys.argv[1])
+          required = {
+              "org/lwjgl/util/spvc/Spvc.class",
+              "org/lwjgl/sdl/SDLPlatform.class",
+          }
+          found = set()
+          jars = list((app / "libs").rglob("*.jar"))
+          for jar in jars:
+              try:
+                  with zipfile.ZipFile(jar) as archive:
+                      names = set(archive.namelist())
+                  found.update(required & names)
+              except zipfile.BadZipFile:
+                  raise SystemExit(f"Invalid JAR: {jar}")
+          missing = required - found
+          if missing:
+              raise SystemExit("Missing Minecraft 26.x LWJGL classes: " + ", ".join(sorted(missing)))
+          print(f"Validated {len(jars)} JAR files and required LWJGL classes.")
+          PY
+
+          echo "Validated Full IPA: $IPA"
+          echo "IPA_SIZE=$(du -h "$IPA" | cut -f1)" >> "$GITHUB_ENV"
+
+      - name: Upload Full IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Amethyst-iOS-Full-IPA-MC-26.3
+          path: Amethyst-iOS/artifacts/org.angelauramc.amethyst-*-ios.ipa
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Upload dSYM symbols
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Amethyst-iOS-dSYM
+          path: Amethyst-iOS/artifacts/AngelAuraAmethyst.dSYM
+          if-no-files-found: warn
+          retention-days: 14
